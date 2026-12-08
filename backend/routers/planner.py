@@ -233,6 +233,34 @@ def _call_llm(project: str, machine_context: str) -> tuple[dict, str]:
 
 _DIFFICULTIES = {"beginner", "intermediate", "advanced"}
 
+_STEP_NUMBER = re.compile(r"(?:^|(?<=\s))(\d{1,2})[.)]\s+")
+
+
+def split_packed_steps(steps: list[str]) -> list[str]:
+    """
+    Models sometimes return all of a phase's steps in ONE string:
+    "1. Cut the frame… 2. Drill holes… 3. Solder…". Split it back into
+    separate steps, but only at numbers that run 1, 2, 3… in order, so
+    values like "0.15mm", "5 V" or "10 passes" never cause a split.
+    """
+    if len(steps) != 1:
+        return steps
+    text = steps[0].strip()
+    cuts, expected = [], 1
+    for m in _STEP_NUMBER.finditer(text):
+        if int(m.group(1)) == expected:
+            cuts.append(m.start())
+            expected += 1
+    if len(cuts) < 2:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return lines if len(lines) > 1 else steps
+    cuts.append(len(text))
+    parts = [text[a:b].strip() for a, b in zip(cuts, cuts[1:])]
+    head = text[:cuts[0]].strip()
+    if head:
+        parts[0] = f"{head} {parts[0]}"
+    return [s for s in parts if s]
+
 
 def validate_plan(plan: dict, machines: dict) -> tuple[dict, list[str]]:
     """
@@ -272,7 +300,11 @@ def validate_plan(plan: dict, machines: dict) -> tuple[dict, list[str]]:
         ids = [str(m) for m in as_list(p.get("machines"))]
         invented += [m for m in ids if m not in allowed]
         p["machines"] = [m for m in ids if m in allowed]
-        p["steps"] = [str(s) for s in as_list(p.get("steps"))][:8]
+        steps = p.get("steps")
+        steps = [steps] if isinstance(steps, str) else as_list(steps)
+        p["steps"] = split_packed_steps([str(s) for s in steps])[:8]
+        if len(p["steps"]) > len(steps) and "steps_split" not in flags:
+            flags.append("steps_split")
         phases.append(p)
     plan["phases"] = phases
 

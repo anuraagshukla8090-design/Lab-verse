@@ -151,3 +151,31 @@ def test_plan_llm_error_is_friendly(llm):
     r = client.post("/plan", json={"project": "Smart plant watering system"})
     assert r.status_code == 429
     assert "busy" in r.json()["detail"]
+
+
+# ── Planner: steps packed into one string (seen live for "RC car" / "drone") ──
+
+PACKED = ("1. Import CAD model into Cura; set layer height 0.15mm, infill 20%. Verify dimensions. "
+          "2. Laser cut acrylic with 30W laser, 80% power, 10 passes. Set supply to 5. Then inspect. "
+          "3. Solder the ESC wires and check continuity.")
+
+
+def test_split_packed_steps():
+    parts = planner.split_packed_steps([PACKED])
+    assert len(parts) == 3
+    assert parts[0].startswith("1. Import") and "0.15mm" in parts[0]
+    assert "Set supply to 5. Then inspect." in parts[1]          # "5." is not step 5
+    assert parts[2].startswith("3. Solder")
+
+
+def test_split_leaves_normal_steps_alone():
+    assert planner.split_packed_steps(["Cut the frame at 0.15mm"]) == ["Cut the frame at 0.15mm"]
+    assert planner.split_packed_steps(["a", "b"]) == ["a", "b"]
+    assert planner.split_packed_steps(["Step one\nStep two"]) == ["Step one", "Step two"]
+
+
+def test_plan_with_packed_steps_is_split(llm):
+    llm["reply"] = '{"project_name": "RC car", "phases": [{"title": "Build", "machines": [], "steps": ["' + PACKED + '"]}]}'
+    body = client.post("/plan", json={"project": "RC car"}).json()
+    assert len(body["plan"]["phases"][0]["steps"]) == 3
+    assert "steps_split" in body["guardrails"]["flags"]
