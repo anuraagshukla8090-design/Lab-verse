@@ -23,6 +23,7 @@ Environment
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -100,8 +101,13 @@ def chat_completion(
     started = time.monotonic()
     last_problem = "no model attempted"
 
+    saw_rate_limit = False
+
     for model in model_chain():
         use_json = json_mode
+        # gpt-oss models reason before answering; reasoning tokens count against
+        # max_tokens and the per-minute quota. "low" keeps plans fast and complete.
+        use_effort = model.startswith("openai/gpt-oss")
         for attempt in range(MAX_RETRIES + 1):
             if time.monotonic() - started > budget_s:
                 raise LLMError("The AI service is taking too long right now. Please try again.",
@@ -111,6 +117,8 @@ def chat_completion(
                        "temperature": temperature, "max_tokens": max_tokens}
             if use_json:
                 payload["response_format"] = {"type": "json_object"}
+            if use_effort:
+                payload["reasoning_effort"] = "low"
 
             try:
                 with httpx.Client(timeout=timeout) as client:
@@ -141,14 +149,31 @@ def chat_completion(
                 continue
 
             body_preview = resp.text[:300]
+            err = _error_obj(resp)
 
             if _model_unavailable(resp):
                 last_problem = f"{model}: unavailable ({resp.status_code})"
                 logger.error("[llm] %s — %s — falling back", last_problem, body_preview)
                 break                                   # next model, no retries
 
+            # JSON mode: Groq validates the output and answers 400
+            # json_validate_failed when the model's JSON is invalid/truncated.
+            if resp.status_code == 400 and use_json and (
+                err.get("code") == "json_validate_failed" or "failed_generation" in err
+            ):
+                failed = (err.get("failed_generation") or "").strip()
+                logger.warning("[llm] %s json_validate_failed (%d chars generated)", model, len(failed))
+                if failed and _is_json(failed):
+                    return failed, model                # valid after all (e.g. trailing text)
+                use_json = False                        # regenerate without JSON mode;
+                continue                                # caller parses/repairs the text
+
             if resp.status_code == 400 and use_json and "response_format" in resp.text:
                 use_json = False                        # model lacks JSON mode — retry plain
+                continue
+
+            if resp.status_code == 400 and use_effort and "reasoning_effort" in resp.text:
+                use_effort = False                      # parameter not supported — retry without
                 continue
 
             if resp.status_code in (401, 403):
@@ -166,18 +191,36 @@ def chat_completion(
                 if attempt < MAX_RETRIES:
                     time.sleep(min(wait, 8.0))
                     continue
-                if resp.status_code == 429:
-                    raise LLMError("The AI service is busy right now. Please wait a moment and try again.",
-                                   status=429, internal=body_preview)
-                break                                   # 5xx after retries → next model
+                saw_rate_limit = saw_rate_limit or resp.status_code == 429
+                break                                   # each Groq model has its own quota → next model
 
-            # Any other 4xx: our request is wrong — don't hammer, surface generically
-            logger.error("[llm] %s HTTP %s: %s", model, resp.status_code, body_preview)
-            raise LLMError("The AI service couldn't process that request. Please try rephrasing.",
-                           status=502, internal=body_preview)
+            # 413 (request too large for this model's quota) or any other 4xx:
+            # another model may still succeed, so fall back instead of failing.
+            last_problem = f"{model}: HTTP {resp.status_code} {err.get('code', '')}"
+            logger.error("[llm] %s — %s — falling back", last_problem, body_preview)
+            break
 
+    if saw_rate_limit:
+        raise LLMError("The AI service is busy right now. Please wait a moment and try again.",
+                       status=429, internal=last_problem)
     raise LLMError("The AI service is unavailable right now. Please try again shortly.",
                    status=503, internal=last_problem)
+
+
+def _error_obj(resp: httpx.Response) -> dict:
+    try:
+        err = resp.json().get("error", {})
+        return err if isinstance(err, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+        return True
+    except ValueError:
+        return False
 
 
 def prompt_guard_flags(text: str) -> bool:

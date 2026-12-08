@@ -98,3 +98,80 @@ def test_default_chain_has_no_retired_models(monkeypatch):
     chain = llm.model_chain()
     assert chain[0] == "openai/gpt-oss-120b"
     assert "qwen/qwen3.6-27b" not in chain and "qwen-qwq-32b" not in chain
+
+
+# ── JSON mode / planner failures seen in production ("RC car" → 502) ──────────
+
+def _json_failed(generation=None):
+    err = {"message": "Failed to generate JSON. Please adjust your prompt.", "type": "invalid_request_error",
+           "code": "json_validate_failed"}
+    if generation is not None:
+        err["failed_generation"] = generation
+    return (400, {"error": err})
+
+
+class Recorder(FakeGroq):
+    """FakeGroq that also keeps every payload, to check JSON mode was dropped."""
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.payloads = []
+
+    def post(self, client, url, headers=None, json=None):
+        self.payloads.append(dict(json))
+        return super().post(client, url, headers=headers, json=json)
+
+
+@pytest.fixture
+def rec(fake, monkeypatch):
+    def install(script):
+        f = Recorder(script)
+        monkeypatch.setattr(httpx.Client, "post", lambda self, url, **kw: f.post(self, url, **kw))
+        return f
+    return install
+
+
+def test_json_validate_failed_regenerates_without_json_mode(rec):
+    f = rec({"qwen/qwen3.6-27b": [_json_failed('{"project_name": "RC car", "phases": ['), ok('{"project_name": "RC car"}')]})
+    text, model = llm.chat_completion(MSG, json_mode=True)
+    assert text == '{"project_name": "RC car"}'
+    assert "response_format" in f.payloads[0]
+    assert "response_format" not in f.payloads[1]           # retried in plain mode
+
+
+def test_json_validate_failed_with_valid_generation_is_used(rec):
+    f = rec({"qwen/qwen3.6-27b": [_json_failed('{"project_name": "RC car"}')]})
+    assert llm.chat_completion(MSG, json_mode=True)[0] == '{"project_name": "RC car"}'
+    assert len(f.payloads) == 1                             # no extra generation needed
+
+
+def test_request_too_large_falls_back(rec):
+    rec({"qwen/qwen3.6-27b": [(413, {"error": {"code": "rate_limit_exceeded", "message": "Request too large"}})],
+         "openai/gpt-oss-120b": [ok("fine")]})
+    assert llm.chat_completion(MSG)[1] == "openai/gpt-oss-120b"
+
+
+def test_unknown_400_falls_back_instead_of_failing(rec):
+    rec({"qwen/qwen3.6-27b": [(400, {"error": {"code": "something_new"}})],
+         "openai/gpt-oss-120b": [ok("fine")]})
+    assert llm.chat_completion(MSG)[1] == "openai/gpt-oss-120b"
+
+
+def test_rate_limit_on_one_model_falls_back_to_another(rec):
+    rec({"qwen/qwen3.6-27b": [(429, {"error": {}})], "openai/gpt-oss-120b": [ok("fine")]})
+    assert llm.chat_completion(MSG)[1] == "openai/gpt-oss-120b"
+
+
+def test_all_rate_limited_says_busy(rec):
+    rec({m: [(429, {"error": {}})] for m in ("qwen/qwen3.6-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b")})
+    with pytest.raises(llm.LLMError) as e:
+        llm.chat_completion(MSG)
+    assert e.value.status == 429 and "busy" in e.value.user_message
+
+
+def test_gpt_oss_gets_low_reasoning_effort_and_drops_it_if_rejected(rec, monkeypatch):
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    f = rec({"openai/gpt-oss-120b": [(400, {"error": {"message": "unsupported parameter reasoning_effort"}}), ok("fine")]})
+    assert llm.chat_completion(MSG)[0] == "fine"
+    assert f.payloads[0]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in f.payloads[1]
