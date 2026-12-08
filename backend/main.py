@@ -14,22 +14,24 @@ Future phases extend the data layer behind this same contract:
 """
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Receive, Scope, Send
 import json
 from pathlib import Path
 
-from routers.inventory import router as inventory_router
-from routers.planner  import router as planner_router
-
 from dotenv import load_dotenv
 _env_file = Path(__file__).resolve().parent / ".env"
 load_dotenv(_env_file)   # absolute path — works regardless of uvicorn working directory
+# (loaded before the routers so module-level env reads — thresholds, rate limits — see .env)
+
+from routers.inventory import router as inventory_router
+from routers.planner  import router as planner_router
+from rate_limit import chat_limiter
 
 import logging
 logger = logging.getLogger("labverse")
@@ -237,42 +239,42 @@ async def health():
 # ---------------------------------------------------------------------------
 
 class ChatRequest(BaseModel):
-    machine_id: str
-    question:   str
+    # Hard caps stop oversized payloads early; the friendly 500-char limit
+    # is enforced by rag/guardrails.py so the UI gets a readable message.
+    machine_id: str = Field(..., min_length=1, max_length=100, pattern=r"^[a-z0-9_]+$")
+    question:   str = Field(..., max_length=4000)
 
 
-@app.post("/chat", tags=["RAG"])
+@app.post("/chat", tags=["RAG"], dependencies=[Depends(chat_limiter)])
 def chat(req: ChatRequest):
     """
-    RAG pipeline: embed question → Qdrant retrieval (machine_id filter)
-    → confidence threshold → OpenRouter LLM → grounded answer.
+    Guarded RAG pipeline — see rag/chat.py for every stage.
 
     Uses a synchronous `def` so FastAPI runs it in the thread pool,
-    which is correct for blocking calls (sentence-transformers + Qdrant).
+    which is correct for blocking calls (embeddings, Qdrant, httpx).
 
     Returns:
-        answer, machine_id, chunks_used, sources[]
+        answer, machine_id, chunks_used, sources[], model, guardrails{}
     """
-    # Import here to avoid loading sentence-transformers at server startup
-    # (the model downloads ~80 MB on first use and is then cached locally).
     from rag.chat import answer as rag_answer
+    from rag.llm import LLMError
+
+    machines = load_json("machines.json")
+    machine = machines.get(req.machine_id)
+    if machine is None:
+        raise HTTPException(status_code=404, detail="Unknown machine.")
 
     try:
-        result = rag_answer(req.machine_id, req.question)
-        return JSONResponse(content=result)
+        return JSONResponse(content=rag_answer(req.machine_id, req.question, machine))
 
-    except ValueError as exc:
-        # Raised when OPENROUTER_API_KEY is missing
-        raise HTTPException(status_code=503, detail=str(exc))
+    except LLMError as exc:
+        logger.error("[chat] LLM error: %s", exc)
+        raise HTTPException(status_code=exc.status, detail=exc.user_message)
 
     except Exception as exc:
         msg = str(exc).lower()
+        logger.exception("[chat] unexpected error")
         if "collection" in msg and ("not found" in msg or "doesn't exist" in msg):
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Knowledge base not initialised. "
-                    "Run:  python ingest.py  inside the backend folder."
-                ),
-            )
-        raise HTTPException(status_code=500, detail=str(exc))
+            raise HTTPException(status_code=503, detail="The knowledge base is not available right now.")
+        # Never forward raw exception text (URLs, keys, stack details) to the browser
+        raise HTTPException(status_code=500, detail="Something went wrong while answering. Please try again.")

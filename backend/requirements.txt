@@ -14,3 +14,4 @@ fastembed                 # lightweight ONNX embeddings: all-MiniLM-L6-v2 (384-d
 openai                    # OpenRouter uses OpenAI-compatible API
 langchain-text-splitters  # RecursiveCharacterTextSplitter only
 python-dotenv             # load OPENROUTER_API_KEY from .env
+json-repair               # planner: repairs slightly malformed JSON from the LLM

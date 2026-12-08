@@ -25,6 +25,8 @@ import {
   Link2,
   Loader2,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Tag,
   Wrench,
@@ -103,14 +105,13 @@ export default function MachineSheet({ machine, open, onClose }) {
       const result = await chatWithMachine(machine.machine_id, q);
       setAiResponse(result);
     } catch (err) {
-      // Surface backend error message when available; generic fallback otherwise
+      // The backend only ever sends user-safe messages (see rag/llm.py LLMError),
+      // so show them as-is. Network failures get their own wording.
       const msg = err.message || "";
-      if (msg.includes("rate") || msg.includes("429")) {
-        setAiError("The AI service is temporarily busy. Please wait a moment and try again.");
-      } else if (msg.includes("API key") || msg.includes("503")) {
-        setAiError("The AI service is not configured. Please contact the lab administrator.");
+      if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+        setAiError("Can't reach the LabVerse server. Check your connection and try again.");
       } else {
-        setAiError(`Unable to contact the AI service: ${msg}`);
+        setAiError(msg || "Something went wrong. Please try again.");
       }
     } finally {
       setLoading(false);
@@ -441,7 +442,14 @@ function AskAITab({
   textareaRef,
 }) {
   const canAsk = question.trim().length > 0 && !loading;
-  const isFallback = aiResponse && aiResponse.chunks_used === 0;
+  const guard = aiResponse?.guardrails || {};
+  const isBlocked = guard.status === "blocked";
+  const isFallback = aiResponse && (aiResponse.chunks_used === 0 || isBlocked);
+  const answerLabel = isBlocked
+    ? "Blocked by safety guardrail"
+    : isFallback
+      ? "No Match Found"
+      : `Answer · ${aiResponse?.chunks_used} source${aiResponse?.chunks_used !== 1 ? "s" : ""} used`;
 
   return (
     <div className="px-6 py-5 flex flex-col gap-5">
@@ -536,9 +544,11 @@ function AskAITab({
           `}>
             {/* Answer header */}
             <div className="flex items-center gap-2">
-              <Sparkles className={`h-3.5 w-3.5 ${isFallback ? "text-slate-500" : "text-violet-400"}`} />
-              <span className={`text-xs font-semibold uppercase tracking-wider ${isFallback ? "text-slate-500" : "text-violet-400"}`}>
-                {isFallback ? "No Match Found" : `Answer · ${aiResponse.chunks_used} source${aiResponse.chunks_used !== 1 ? "s" : ""} used`}
+              {isBlocked
+                ? <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+                : <Sparkles className={`h-3.5 w-3.5 ${isFallback ? "text-slate-500" : "text-violet-400"}`} />}
+              <span className={`text-xs font-semibold uppercase tracking-wider ${isBlocked ? "text-amber-400" : isFallback ? "text-slate-500" : "text-violet-400"}`}>
+                {answerLabel}
               </span>
             </div>
 
@@ -546,6 +556,31 @@ function AskAITab({
             <p className="text-sm text-slate-200 leading-relaxed whitespace-pre-wrap">
               {sanitizeAnswer(aiResponse.answer)}
             </p>
+
+            {/* Guardrail verdict — only for real answers */}
+            {guard.status === "passed" && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+                {guard.grounded ? (
+                  <span className="flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-emerald-300">
+                    <ShieldCheck className="h-3 w-3" /> Grounded in documentation
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-amber-300">
+                    <ShieldAlert className="h-3 w-3" /> Some values unverified
+                  </span>
+                )}
+                {typeof guard.support === "number" && (
+                  <span className="rounded-full bg-white/5 px-2 py-0.5 text-slate-400">
+                    {Math.round(guard.support * 100)}% doc-supported
+                  </span>
+                )}
+                {aiResponse.model && (
+                  <span className="rounded-full bg-white/5 px-2 py-0.5 font-mono text-slate-500">
+                    {aiResponse.model}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Sources collapsible — only when we have real sources */}
