@@ -227,3 +227,24 @@ Load Pannellum via `<script>` and `<link>` tags injected dynamically in `Panoram
 - ⚠️ Requires internet access during development (CDN load).
 - ⚠️ Cannot version-lock Pannellum via `package.json`.
 - ✅ Works reliably with React's lifecycle (script loaded before `pannellum.viewer()` is called in `useEffect`).
+
+---
+
+### ADR-010 — 3D Lab View: three.js Drawn From a Backend Floor Plan
+
+**Date:** 2026-12-23
+**Status:** Accepted
+
+**Decision:**
+Add an interactive 3D model of the lab beside the 360° photos. The floor plan lives in `backend/data/lab_layout_3d.json`, is served by the new `GET /lab-layout`, and is drawn with three.js. Object shapes are built in code (`frontend/src/lib/lab3d/shapes.js`) and chosen by a generic `model` name in the JSON.
+
+**Reason:**
+- Photos show one spot at a time; a model shows where everything is and lets visitors search for a machine and go to it.
+- Keeping positions in the backend follows Rules 2, 3 and 7: moving a machine is a JSON edit.
+- Shapes built in code need no 3D files to download or host, unlike Blender exports.
+
+**Tradeoffs:**
+- ⚠️ Positions and room sizes were estimated from the panoramas, not measured.
+- ⚠️ Shapes are simplified; a new kind of object needs a new function in `shapes.js` (unknown names fall back to a plain box).
+- ⚠️ Adds the `three` dependency. It is loaded only when the 3D view is opened.
+- ✅ If `/lab-layout` is unavailable the 3D button is hidden and the rest of the app is unaffected.

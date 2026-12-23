@@ -290,6 +290,24 @@ Specs are a free-form key-value dictionary. Keys are human-readable spec names; 
 
 ---
 
+## Schema: `lab_layout_3d.json`
+
+Floor plan for the 3D view, served by `GET /lab-layout`. Units are metres: `x` = east, `z` = south. `rot` is in degrees: 0 faces south, 90 east, 180 north, -90 west.
+
+| Key | Contents |
+|---|---|
+| `zones` | Rooms: `rect` is `[x0, z0, x1, z1]`; `start` is the node where walking begins |
+| `walls` | `a` → `b`, with `openings` measured in metres from `a` (`window`, `door`, `door_closed`; `hole` / `gap` for thin paint layers) |
+| `pillars` | `pos` and `size` |
+| `fixtures` | Furniture: `model`, `pos`, `rot` |
+| `machines` | `machine_id`, `model`, `pos`, `rot`; `y` is height above the floor (0.84 = on a bench); `name` is required only if the machine is not in `machines.json` |
+| `racks` | Inventory racks: `rack_id` and `lab_id` must match the inventory files |
+| `nodes` | Where each 360° photo was taken, keyed by scene id |
+
+`model` names are defined in `frontend/src/lib/lab3d/shapes.js`.
+
+---
+
 ## File Relationships Diagram
 
 ```
