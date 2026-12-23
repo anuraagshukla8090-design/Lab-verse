@@ -21,6 +21,11 @@ export async function getLabConfig() {
   return apiFetch("/lab-config");
 }
 
+/** Fetch the 3D floor plan (rooms, walls, furniture, machine positions). */
+export async function getLabLayout() {
+  return apiFetch("/lab-layout");
+}
+
 /**
  * Fetch all machines with metadata and content merged.
  * Returns a map keyed by machine_id.

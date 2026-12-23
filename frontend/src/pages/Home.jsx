@@ -1,11 +1,11 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from "react";
 import PanoramaViewer         from "@/components/PanoramaViewer";
 import MachineSheet           from "@/components/MachineSheet";
 import InventorySheet         from "@/components/InventorySheet";
 import ProjectPlannerSheet    from "@/components/ProjectPlannerSheet";
 import LoadingScreen          from "@/components/LoadingScreen";
 import NavigationCompass      from "@/components/NavigationCompass";
-import { getLabConfig, getMachines } from "@/lib/api";
+import { getLabConfig, getLabLayout, getMachines } from "@/lib/api";
 import { preloadAdjacentScenes }     from "@/lib/preloader";
 import {
   Map,
@@ -20,7 +20,12 @@ import {
   Cpu,
   Wrench,
   Boxes,
+  Box,
+  Camera,
 } from "lucide-react";
+
+// three.js is large, so it is only downloaded when the 3D view is opened.
+const Lab3DView = lazy(() => import("@/components/Lab3DView"));
 
 /**
  * Home — root page
@@ -33,6 +38,7 @@ import {
  *  5. Open MachineSheet when a machine hotspot is clicked
  *  6. Navigate to a new scene when a nav hotspot or compass arrow is clicked
  *  7. Provide DevPanel for coordinate capture during hotspot placement
+ *  8. Switch between the 360° photos and the 3D model of the lab
  *
  * Scene selector (dropdown) is hidden behind a small debug button.
  * Navigation is primarily driven by in-panorama arrows and the compass HUD.
@@ -51,6 +57,8 @@ export default function Home() {
   const [debugMenuOpen, setDebugMenuOpen] = useState(false);  // scene-jump dropdown
   const [labMenuOpen,   setLabMenuOpen]   = useState(false);  // lab-select dropdown
   const [overlayState,  setOverlayState]  = useState("idle"); // idle | closing | opening
+  const [labLayout,     setLabLayout]     = useState(null);   // null → 3D view unavailable
+  const [view,          setView]          = useState("photo"); // photo | 3d
 
   // Ref mirrors overlayState so handleNavigate can read it without becoming stale.
   // Using a ref avoids adding overlayState to useCallback deps, keeping the callback
@@ -78,6 +86,10 @@ export default function Home() {
       }
     }
     bootstrap();
+    // Optional: without a floor plan the app still works, just without the 3D button.
+    getLabLayout()
+      .then(setLabLayout)
+      .catch((err) => console.warn("[LabVerse] 3D layout unavailable:", err.message));
   }, []);
 
   // ------------------------------------------------------------------
@@ -111,10 +123,21 @@ export default function Home() {
     }, 230 + 490);
   }, []);
 
-  const handleMachineClick = useCallback((machineId) => {
-    setActiveMachine(machines[machineId] ?? { machine_id: machineId, name: machineId });
+  const handleMachineClick = useCallback((machineId, fallbackName) => {
+    setActiveMachine(machines[machineId] ?? { machine_id: machineId, name: fallbackName || machineId });
     setSheetOpen(true);
   }, [machines]);
+
+  const switchView = useCallback((next) => {
+    setView(next);
+    setDebugMenuOpen(false);
+    setLabMenuOpen(false);
+  }, []);
+
+  const handleOpenPanorama = useCallback((sceneId) => {
+    setCurrentScene(sceneId);
+    switchView("photo");
+  }, [switchView]);
 
   const handleSheetClose = useCallback(() => {
     setSheetOpen(false);
@@ -194,6 +217,7 @@ export default function Home() {
   const scene      = labConfig.scenes[currentScene];
   const sceneList  = Object.keys(labConfig.scenes);
   const sceneLabel = scene?.label || currentScene.replace(/_/g, " ");
+  const is3D       = view === "3d" && labLayout;
 
 
   return (
@@ -211,15 +235,33 @@ export default function Home() {
         />
       )}
 
-      {/* ---- 360° Panorama Viewer ---- */}
-      <PanoramaViewer
-        labConfig={labConfig}
-        currentScene={currentScene}
-        machineNames={machineNames}
-        onNavigate={handleNavigate}
-        onMachineClick={handleMachineClick}
-        onInventoryClick={handleInventoryClick}
-      />
+      {/* ---- 3D model or 360° Panorama Viewer ---- */}
+      {is3D ? (
+        <Suspense
+          fallback={
+            <p className="absolute inset-0 flex items-center justify-center text-sm text-slate-400">Loading 3D lab…</p>
+          }
+        >
+          <Lab3DView
+            layout={labLayout}
+            labConfig={labConfig}
+            machines={machines}
+            currentScene={currentScene}
+            onMachineClick={handleMachineClick}
+            onInventoryClick={handleInventoryClick}
+            onOpenPanorama={handleOpenPanorama}
+          />
+        </Suspense>
+      ) : (
+        <PanoramaViewer
+          labConfig={labConfig}
+          currentScene={currentScene}
+          machineNames={machineNames}
+          onNavigate={handleNavigate}
+          onMachineClick={handleMachineClick}
+          onInventoryClick={handleInventoryClick}
+        />
+      )}
 
       {/* ---- Top Bar ---- */}
       <header className="pointer-events-none absolute top-0 left-0 right-0 z-20 flex items-start justify-between px-5 pt-5">
@@ -243,8 +285,28 @@ export default function Home() {
           </div>
         </div>
 
-        {/* Right side: Global Inventory button + Scene breadcrumb pill */}
+        {/* Right side: View switch + Global Inventory button + Scene breadcrumb pill */}
         <div className="pointer-events-auto flex items-center gap-2">
+          {labLayout && (
+            <div className="flex rounded-full border border-white/15 bg-black/60 p-0.5 backdrop-blur-md" role="group" aria-label="View">
+              {[["photo", "360°", Camera], ["3d", "3D", Box]].map(([id, label, Icon]) => (
+                <button
+                  key={id}
+                  id={`view-${id}-btn`}
+                  onClick={() => switchView(id)}
+                  aria-pressed={view === id}
+                  title={id === "3d" ? "Explore the lab in 3D" : "View 360° photos"}
+                  className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    view === id ? "bg-blue-600 text-white" : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
           {/* Global Inventory button */}
           <button
             id="global-inventory-btn"
@@ -262,7 +324,7 @@ export default function Home() {
           </button>
 
           {/* Scene breadcrumb pill */}
-          <div className="flex items-center gap-2 rounded-full border border-white/15 bg-black/50 px-4 py-2 backdrop-blur-md text-xs font-medium text-slate-300">
+          <div className={`${is3D ? "hidden" : "flex"} items-center gap-2 rounded-full border border-white/15 bg-black/50 px-4 py-2 backdrop-blur-md text-xs font-medium text-slate-300`}>
             <Map className="h-3.5 w-3.5 text-blue-400 shrink-0" />
             <span className="capitalize">{sceneLabel}</span>
           </div>
@@ -271,7 +333,7 @@ export default function Home() {
 
       {/* ---- Navigation Compass HUD — bottom center ----
            Hoisted above the bottom bar. Pointer-events managed per child. */}
-      <div className="pointer-events-none absolute bottom-20 left-0 right-0 z-20 flex justify-center px-4">
+      <div className={`pointer-events-none absolute bottom-20 left-0 right-0 z-20 justify-center px-4 ${is3D ? "hidden" : "flex"}`}>
         <div className="pointer-events-auto">
           <NavigationCompass
             scene={scene}
@@ -301,7 +363,7 @@ export default function Home() {
           </button>
 
           {/* Select Lab dropdown */}
-          <div className="relative">
+          <div className={is3D ? "hidden" : "relative"}>
             <button
               id="lab-selector-btn"
               onClick={() => {
@@ -389,7 +451,7 @@ export default function Home() {
           </div>
 
           {/* Scenes dropdown (Scrollable) */}
-          <div className="relative">
+          <div className={is3D ? "hidden" : "relative"}>
             <button
               id="scene-selector-btn"
               onClick={() => {
@@ -454,7 +516,7 @@ export default function Home() {
         </div>
 
         {/* Right side: Legend */}
-        <div className="pointer-events-none flex items-center gap-3 rounded-xl border border-white/10 bg-black/50 px-3 py-2 backdrop-blur-md text-xs text-slate-400">
+        <div className={`pointer-events-none items-center gap-3 rounded-xl border border-white/10 bg-black/50 px-3 py-2 backdrop-blur-md text-xs text-slate-400 ${is3D ? "hidden" : "flex"}`}>
           <div className="flex items-center gap-1.5">
             <Navigation2 className="h-3 w-3 text-blue-400" />
             <span>Navigate</span>
@@ -483,7 +545,7 @@ export default function Home() {
       {inventorySheetOpen && activeRack && (
         <InventorySheet
           rack={activeRack}
-          labId={currentScene?.startsWith("node_1") ? "mechanical_lab" : (labConfig?.lab_id || "main_lab")}
+          labId={activeRack.lab_id || (currentScene?.startsWith("node_1") ? "mechanical_lab" : (labConfig?.lab_id || "main_lab"))}
           onClose={handleInventorySheetClose}
         />
       )}

@@ -198,6 +198,17 @@ async def get_lab_config():
     return JSONResponse(content=data, headers={"Cache-Control": "public, max-age=30"})
 
 
+@app.get("/lab-layout", tags=["Lab"])
+async def get_lab_layout():
+    """
+    Return the 3D floor plan: rooms, walls, furniture, machine and node positions.
+    The 3D view is drawn entirely from this file, so moving a machine only means
+    editing backend/data/lab_layout_3d.json.
+    """
+    data = load_json("lab_layout_3d.json")
+    return JSONResponse(content=data, headers={"Cache-Control": "public, max-age=30"})
+
+
 @app.get("/machines", tags=["Machines"])
 async def get_machines():
     """
